@@ -2,12 +2,13 @@ from flask import Flask, request, jsonify
 from flask_cors import CORS
 import requests
 import pyodbc
-import configparser
 import os
 import re
 import datetime
 from dotenv import load_dotenv
 from chardet.universaldetector import UniversalDetector
+from rag_system import RAGSystem
+from agent_system import SQLAgent
 
 # Load environment variables
 load_dotenv()
@@ -19,18 +20,23 @@ CORS(app)  # Enable CORS for React frontend
 MAX_ROWS = 1000  # Maximum rows returned per query
 QUERY_TIMEOUT = 5  # Query timeout in seconds
 
-# Load configuration
-config = configparser.ConfigParser()
+# Get script directory for schema file
 script_dir = os.path.dirname(os.path.abspath(__file__))
-config_path = os.path.join(script_dir, 'config.ini')
-config.read(config_path)
 
-# Database Configuration
-server = config['database']['server']
-database = config['database']['database']
-username = config['database']['username']
-password = config['database']['password']
-driver = config['database']['driver']
+# Database Configuration from Environment Variables
+server = os.getenv('DB_SERVER')
+database = os.getenv('DB_DATABASE')
+username = os.getenv('DB_USERNAME')
+password = os.getenv('DB_PASSWORD')
+driver = os.getenv('DB_DRIVER', '{ODBC Driver 17 for SQL Server}')
+
+# Initialize RAG System
+print("[INIT] Initializing RAG system...")
+rag_system = RAGSystem(db_path=os.path.join(script_dir, "chroma_db"))
+
+# Initialize SQL Agent
+print("[INIT] Initializing SQL Agent...")
+sql_agent = SQLAgent(openai_api_key=os.getenv('OPENAI_API_KEY'))
 
 # Read Schema File
 schema_filename = os.path.join(script_dir, "company_industry_db.sql")
@@ -46,6 +52,10 @@ file_encoding = detector.result['encoding']
 
 with open(schema_filename, "r", encoding=file_encoding) as file:
     full_schema = file.read()
+
+# Index schema in RAG system for retrieval
+print("[INIT] Indexing schema in RAG system...")
+rag_system.index_schema(full_schema)
 
 # Database Connection
 def connect_to_db():
@@ -383,65 +393,84 @@ def process_query():
             }), 400
         
         print("[API] ✓ Proceeding with database query")
+        print(f"[API] Using HYBRID RAG + AGENT approach")
 
         # Connect to database
         conn = connect_to_db()
         if not conn:
             return jsonify({"error": "Failed to connect to database"}), 500
 
-        # Generate and execute query with retry logic
-        attempts = 3
-        error_message = None
-
-        for attempt in range(attempts):
-            sql_query_prompt = generate_sql_query_prompt(user_prompt, error_message)
-            sql_query = get_sql_query_from_ai(sql_query_prompt)
-
-            if not sql_query:
-                log_query(user_prompt, "N/A", "FAILED", "Failed to generate SQL query")
-                return jsonify({"error": "Failed to generate SQL query"}), 500
-
-            # Validate SQL query for security
-            is_valid, validation_error = validate_sql_query(sql_query)
-            if not is_valid:
-                log_query(user_prompt, sql_query, "BLOCKED", validation_error)
-                return jsonify({
-                    "error": validation_error,
-                    "query": sql_query
-                }), 403
-
-            result = execute_query(sql_query, conn)
-
-            if result["success"]:
-                log_query(user_prompt, sql_query, "SUCCESS")
-                response_data = {
-                    "success": True,
-                    "query": sql_query,
-                    "data": result["data"],
-                    "columns": result["columns"],
-                    "row_count": result.get("row_count", len(result["data"]))
-                }
-                if "warning" in result:
-                    response_data["warning"] = result["warning"]
-                return jsonify(response_data)
-            else:
-                error_message = result["error"]
-                if attempt == attempts - 1:
-                    log_query(user_prompt, sql_query, "ERROR", error_message)
-                    return jsonify({
-                        "success": False,
-                        "query": sql_query,
-                        "error": error_message
-                    })
-
+        # === RAG: Retrieve relevant context ===
+        print("[RAG] Retrieving relevant context...")
+        rag_context = rag_system.retrieve_context(user_prompt, top_k=3)
+        
+        # === AGENT: Execute workflow with reasoning and error correction ===
+        success, result, sql_query = sql_agent.execute_agent_workflow(
+            user_question=user_prompt,
+            rag_context=rag_context,
+            full_schema=full_schema,
+            execute_query_func=lambda q: execute_query(q, conn),
+            validate_sql_func=validate_sql_query
+        )
+        
         conn.close()
+        
+        if success:
+            # Store successful query in RAG for future reference
+            row_count = result.get("row_count", len(result.get("data", [])))
+            rag_system.store_successful_query(user_prompt, sql_query, row_count)
+            
+            log_query(user_prompt, sql_query, "SUCCESS")
+            response_data = {
+                "success": True,
+                "query": sql_query,
+                "data": result["data"],
+                "columns": result["columns"],
+                "row_count": row_count,
+                "method": "RAG + Agent"  # Indicate hybrid approach was used
+            }
+            if "warning" in result:
+                response_data["warning"] = result["warning"]
+            return jsonify(response_data)
+        else:
+            error_message = result.get("error", "Unknown error")
+            log_query(user_prompt, sql_query or "N/A", "ERROR", error_message)
+            return jsonify({
+                "success": False,
+                "query": sql_query,
+                "error": error_message
+            })
 
     except Exception as e:
+        print(f"[API] Exception: {str(e)}")
         return jsonify({"error": str(e)}), 500
 
 @app.route('/api/health', methods=['GET'])
 def health_check():
     return jsonify({"status": "ok"})
+
+@app.route('/api/rag/stats', methods=['GET'])
+def rag_stats():
+    """Get RAG system statistics"""
+    try:
+        schema_count = rag_system.schema_collection.count()
+        query_count = rag_system.query_collection.count()
+        return jsonify({
+            "schemas_indexed": schema_count,
+            "queries_stored": query_count,
+            "status": "active"
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/rag/clear', methods=['POST'])
+def clear_rag():
+    """Clear stored queries (for testing)"""
+    try:
+        rag_system.clear_queries()
+        return jsonify({"message": "Query history cleared"})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 if __name__ == '__main__':
     import logging
@@ -456,11 +485,13 @@ if __name__ == '__main__':
     log.setLevel(logging.ERROR)
     
     print("\n")
-    print("=" * 50)
-    print("  ✅ Backend Server Running")
+    print("=" * 60)
+    print("  ✅ Backend Server Running - HYBRID RAG + AGENT MODE")
     print("  🌐 http://127.0.0.1:5000")
+    print("  🧠 RAG System: Active")
+    print("  🤖 Agent System: Active")
     print("  Press CTRL+C to quit")
-    print("=" * 50)
+    print("=" * 60)
     print("\n")
     
     app.run(debug=False, port=5000, use_reloader=False)

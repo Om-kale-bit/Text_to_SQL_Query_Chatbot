@@ -27,19 +27,23 @@ ChartJS.register(
   Legend
 );
 
+const MAX_CHATS = 50; // Limit stored chats to prevent localStorage bloat
+
 function App() {
   const [chats, setChats] = useState(() => {
-    const savedChats = localStorage.getItem('sqlChats');
-    if (savedChats) {
-      const parsed = JSON.parse(savedChats);
-      // Convert timestamp strings back to Date objects
-      return parsed.map(chat => ({
-        ...chat,
-        messages: chat.messages.map(msg => ({
-          ...msg,
-          timestamp: new Date(msg.timestamp)
-        }))
-      }));
+    try {
+      const savedChats = localStorage.getItem('sqlChats');
+      if (savedChats) {
+        const parsed = JSON.parse(savedChats);
+        // Lazy timestamp conversion - only convert when needed during render
+        return parsed.map(chat => ({
+          ...chat,
+          messages: chat.messages
+        }));
+      }
+    } catch (error) {
+      console.error('Error loading chats from localStorage:', error);
+      localStorage.removeItem('sqlChats');
     }
     return [{
       id: Date.now(),
@@ -57,15 +61,44 @@ function App() {
   const [isLoading, setIsLoading] = useState(false);
   const [messageViews, setMessageViews] = useState({}); // Track view mode per message
   const messagesEndRef = useRef(null);
+  const saveTimeoutRef = useRef(null);
 
-  const currentChat = chats.find(chat => chat.id === currentChatId);
+  const currentChat = useMemo(() => 
+    chats.find(chat => chat.id === currentChatId),
+    [chats, currentChatId]
+  );
+  
   const messages = useMemo(() => {
     return currentChat ? currentChat.messages : [];
   }, [currentChat]);
 
-  // Save chats to localStorage whenever they change
+  // Debounced save to localStorage to avoid frequent writes
   useEffect(() => {
-    localStorage.setItem('sqlChats', JSON.stringify(chats));
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+    }
+    saveTimeoutRef.current = setTimeout(() => {
+      try {
+        // Limit stored chats to prevent localStorage from growing too large
+        const chatsToSave = chats.slice(0, MAX_CHATS);
+        localStorage.setItem('sqlChats', JSON.stringify(chatsToSave));
+      } catch (error) {
+        console.error('Error saving chats to localStorage:', error);
+        // If localStorage is full, try to save fewer chats
+        try {
+          const reducedChats = chats.slice(0, 10);
+          localStorage.setItem('sqlChats', JSON.stringify(reducedChats));
+        } catch (e) {
+          console.error('Failed to save even reduced chats:', e);
+        }
+      }
+    }, 500);
+    
+    return () => {
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+      }
+    };
   }, [chats]);
 
   const scrollToBottom = () => {
@@ -74,7 +107,7 @@ function App() {
 
   useEffect(() => {
     scrollToBottom();
-  }, [messages]);
+  }, [messages.length]);
 
   const createNewChat = () => {
     const newChat = {
@@ -193,7 +226,8 @@ function App() {
   };
 
   const formatTimestamp = (date) => {
-    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const dateObj = date instanceof Date ? date : new Date(date);
+    return dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   };
 
   const toggleView = (messageIndex, viewMode, chartType = 'bar') => {
@@ -203,7 +237,7 @@ function App() {
     }));
   };
 
-  const prepareChartData = (data, columns, chartType = 'bar') => {
+  const prepareChartData = useMemo(() => (data, columns, chartType = 'bar') => {
     if (!data || data.length === 0 || !columns || columns.length < 2) return null;
 
     let labels = [];
@@ -256,9 +290,9 @@ function App() {
         hoverBorderWidth: 3
       }]
     };
-  };
+  }, []);
 
-  const getChartOptions = (chartType) => {
+  const getChartOptions = useMemo(() => (chartType) => {
     const isPieOrDoughnut = chartType === 'pie' || chartType === 'doughnut';
     
     const options = {
@@ -325,7 +359,7 @@ function App() {
     }
 
     return options;
-  };
+  }, []);
 
   const renderChart = (data, columns, chartType) => {
     const chartData = prepareChartData(data, columns, chartType);
